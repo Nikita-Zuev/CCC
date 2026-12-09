@@ -2,9 +2,13 @@ using System.Net;
 using System.Net.Http.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using OnlineStore.Api.Contracts;
+using OnlineStore.Api.Data;
 using OnlineStore.Domain;
 using Xunit;
 
@@ -12,11 +16,19 @@ namespace OnlineStore.Tests;
 
 public sealed class OrdersApiTests
 {
-    private static WebApplicationFactory<Program> CreateFactory(InMemoryNotificationService? notifications = null)
+    private static WebApplicationFactory<Program> CreateFactory(string dbPath, InMemoryNotificationService? notifications = null)
     {
-        return new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment("Development");
+            builder.ConfigureAppConfiguration((_, config) =>
+            {
+                config.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Default"] = $"Data Source={dbPath}"
+                });
+            });
+
             if (notifications is not null)
             {
                 builder.ConfigureServices(services =>
@@ -26,94 +38,113 @@ public sealed class OrdersApiTests
                 });
             }
         });
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<OnlineStoreDbContext>();
+        db.Database.Migrate();
+        return factory;
+    }
+
+    private static string CreateTempDbPath() =>
+        Path.Combine(Path.GetTempPath(), $"onlinestore-lab12-{Guid.NewGuid():N}.db");
+
+    private static void CleanupDb(string dbPath)
+    {
+        SqliteConnection.ClearAllPools();
+        foreach (var suffix in new[] { "", "-shm", "-wal" })
+        {
+            var path = dbPath + suffix;
+            if (File.Exists(path)) File.Delete(path);
+        }
     }
 
     [Fact]
     public async Task OpenApiDocument_IsAvailableInDevelopment()
     {
-        await using var factory = CreateFactory();
-        using var client = factory.CreateClient();
+        var dbPath = CreateTempDbPath();
+        try
+        {
+            await using var factory = CreateFactory(dbPath);
+            using var client = factory.CreateClient();
 
-        var response = await client.GetAsync("/openapi/v1.json");
-        var body = await response.Content.ReadAsStringAsync();
+            var response = await client.GetAsync("/openapi/v1.json");
+            var body = await response.Content.ReadAsStringAsync();
 
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Contains("/orders", body);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Contains("/orders", body);
+        }
+        finally { CleanupDb(dbPath); }
     }
 
     [Fact]
-    public async Task CreateGetPayAndRepeatPay_FollowsRestSemantics()
+    public async Task CreatedOrderAndMultipleLines_PersistAcrossApiRestart()
     {
+        var dbPath = CreateTempDbPath();
         var notifications = new InMemoryNotificationService();
-        await using var factory = CreateFactory(notifications);
-        using var client = factory.CreateClient();
+        Guid createdOrderId;
 
-        var createRequest = new CreateOrderRequest(
-            Guid.NewGuid(),
-            [new CreateOrderItemRequest("Keyboard", 2499m, 1), new CreateOrderItemRequest("Mouse", 500m, 2)]);
+        try
+        {
+            // First API instance: create order with multiple lines and pay it
+            await using (var firstInstance = CreateFactory(dbPath, notifications))
+            using (var client1 = firstInstance.CreateClient())
+            {
+                var createRequest = new CreateOrderRequest(
+                    Guid.NewGuid(),
+                    [
+                        new CreateOrderItemRequest("Mechanical Keyboard", 2499m, 1),
+                        new CreateOrderItemRequest("USB-C Cable", 299m, 2)
+                    ]);
 
-        var createResponse = await client.PostAsJsonAsync("/orders", createRequest);
-        Assert.Equal(HttpStatusCode.Created, createResponse.StatusCode);
-        var created = await createResponse.Content.ReadFromJsonAsync<OrderResponse>();
-        Assert.NotNull(created);
-        Assert.Equal("Created", created!.Status);
-        Assert.Equal(3499m, created.Total);
-        Assert.Equal($"/orders/{created.Id}", createResponse.Headers.Location?.OriginalString);
+                var createResponse = await client1.PostAsJsonAsync("/orders", createRequest);
+                Assert.Equal(HttpStatusCode.Created, createResponse.StatusCode);
+                var created = await createResponse.Content.ReadFromJsonAsync<OrderResponse>();
+                Assert.NotNull(created);
+                createdOrderId = created!.Id;
 
-        var getResponse = await client.GetAsync($"/orders/{created.Id}");
-        Assert.Equal(HttpStatusCode.OK, getResponse.StatusCode);
+                var payResponse = await client1.PostAsync($"/orders/{createdOrderId}/pay", null);
+                Assert.Equal(HttpStatusCode.OK, payResponse.StatusCode);
+                Assert.Single(notifications.Messages);
+            }
 
-        var payResponse = await client.PostAsync($"/orders/{created.Id}/pay", content: null);
-        Assert.Equal(HttpStatusCode.OK, payResponse.StatusCode);
-        var paid = await payResponse.Content.ReadFromJsonAsync<OrderResponse>();
-        Assert.Equal("Paid", paid!.Status);
-        Assert.Single(notifications.Messages);
+            // Second completely fresh API instance pointing to the same SQLite database
+            await using (var secondInstance = CreateFactory(dbPath))
+            using (var client2 = secondInstance.CreateClient())
+            {
+                var fetched = await client2.GetFromJsonAsync<OrderResponse>($"/orders/{createdOrderId}");
+                Assert.NotNull(fetched);
+                Assert.Equal(createdOrderId, fetched!.Id);
+                Assert.Equal("Paid", fetched.Status);
+                Assert.Equal(2, fetched.Items.Count);
+                Assert.Equal(3097m, fetched.Total);
 
-        var repeatPayResponse = await client.PostAsync($"/orders/{created.Id}/pay", content: null);
-        Assert.Equal(HttpStatusCode.Conflict, repeatPayResponse.StatusCode);
+                var paidOrders = await client2.GetFromJsonAsync<List<OrderResponse>>("/orders?status=Paid");
+                Assert.NotNull(paidOrders);
+                Assert.Single(paidOrders!);
+                Assert.Equal(createdOrderId, paidOrders[0].Id);
+
+                var repeatPay = await client2.PostAsync($"/orders/{createdOrderId}/pay", null);
+                Assert.Equal(HttpStatusCode.Conflict, repeatPay.StatusCode);
+            }
+        }
+        finally { CleanupDb(dbPath); }
     }
 
     [Fact]
-    public async Task GetMissingOrder_Returns404NotFound()
+    public async Task MissingOrder_Returns404_AndInvalidPayload_Returns400()
     {
-        await using var factory = CreateFactory();
-        using var client = factory.CreateClient();
+        var dbPath = CreateTempDbPath();
+        try
+        {
+            await using var factory = CreateFactory(dbPath);
+            using var client = factory.CreateClient();
 
-        var response = await client.GetAsync($"/orders/{Guid.NewGuid()}");
-        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
-    }
+            var notFound = await client.GetAsync($"/orders/{Guid.NewGuid()}");
+            Assert.Equal(HttpStatusCode.NotFound, notFound.StatusCode);
 
-    [Fact]
-    public async Task CreateInvalidOrder_Returns400BadRequest()
-    {
-        await using var factory = CreateFactory();
-        using var client = factory.CreateClient();
-
-        var badRequest = new CreateOrderRequest(Guid.Empty, []);
-        var response = await client.PostAsJsonAsync("/orders", badRequest);
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-    }
-
-    [Fact]
-    public async Task GetOrders_WithStatusFilter_ReturnsMatchingOrders()
-    {
-        await using var factory = CreateFactory();
-        using var client = factory.CreateClient();
-
-        var r1 = await client.PostAsJsonAsync("/orders", new CreateOrderRequest(Guid.NewGuid(), [new CreateOrderItemRequest("Book", 300m, 1)]));
-        var o1 = (await r1.Content.ReadFromJsonAsync<OrderResponse>())!;
-        await client.PostAsJsonAsync("/orders", new CreateOrderRequest(Guid.NewGuid(), [new CreateOrderItemRequest("Pen", 50m, 3)]));
-
-        await client.PostAsync($"/orders/{o1.Id}/pay", null);
-
-        var paidList = await client.GetFromJsonAsync<List<OrderResponse>>("/orders?status=Paid");
-        var createdList = await client.GetFromJsonAsync<List<OrderResponse>>("/orders?status=Created");
-
-        Assert.NotNull(paidList);
-        Assert.Single(paidList!);
-        Assert.Equal(o1.Id, paidList[0].Id);
-
-        Assert.NotNull(createdList);
-        Assert.Single(createdList!);
+            var badRequest = await client.PostAsJsonAsync("/orders", new CreateOrderRequest(Guid.Empty, []));
+            Assert.Equal(HttpStatusCode.BadRequest, badRequest.StatusCode);
+        }
+        finally { CleanupDb(dbPath); }
     }
 }

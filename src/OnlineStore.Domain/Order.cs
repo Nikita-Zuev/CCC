@@ -61,14 +61,32 @@ public sealed class Order
     public event Action<Order>? OrderPaid;
     public event Action<Order>? OrderCancelled;
 
-    public Order(Guid customerId, Guid? id = null)
+    public Order(Guid customerId, Guid? id = null, DateTimeOffset? createdAtUtc = null)
     {
         if (customerId == Guid.Empty)
             throw new ArgumentException("CustomerId cannot be empty.", nameof(customerId));
 
         Id = id ?? Guid.NewGuid();
         CustomerId = customerId;
-        CreatedAtUtc = DateTimeOffset.UtcNow;
+        CreatedAtUtc = createdAtUtc ?? DateTimeOffset.UtcNow;
+    }
+
+    public static Order Rehydrate(
+        Guid id,
+        Guid customerId,
+        OrderStatus status,
+        DateTimeOffset createdAtUtc,
+        DateTimeOffset? paidAtUtc,
+        IEnumerable<(string ProductName, decimal UnitPrice, int Quantity)> lines)
+    {
+        var order = new Order(customerId, id, createdAtUtc);
+        foreach (var line in lines)
+        {
+            order._items.Add(new OrderItem(new Product(line.ProductName, line.UnitPrice), line.Quantity));
+        }
+        order.Status = status;
+        order.PaidAtUtc = paidAtUtc;
+        return order;
     }
 
     public void AddItem(Product product, int quantity)

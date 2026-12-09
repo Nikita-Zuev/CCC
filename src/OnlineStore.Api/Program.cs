@@ -1,12 +1,14 @@
+using Microsoft.EntityFrameworkCore;
 using OnlineStore.Api.Contracts;
+using OnlineStore.Api.Data;
 using OnlineStore.Domain;
 
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddOpenApi();
-builder.Services.AddSingleton<IOrderRepository, InMemoryOrderRepository>();
+builder.Services.AddDbContext<OnlineStoreDbContext>(options =>
+    options.UseSqlite(builder.Configuration.GetConnectionString("Default") ?? "Data Source=onlinestore.db"));
 builder.Services.AddSingleton<INotificationService, ConsoleNotificationService>();
-builder.Services.AddScoped<OrderApplicationService>();
 
 var app = builder.Build();
 
@@ -17,42 +19,49 @@ if (app.Environment.IsDevelopment())
 
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 
-app.MapGet("/orders", (string? status, OrderApplicationService orderService) =>
+app.MapGet("/orders", async (string? status, OnlineStoreDbContext db, CancellationToken cancellationToken) =>
 {
-    OrderStatus? parsedStatus = null;
+    IQueryable<OrderRow> query = db.Orders
+        .AsNoTracking()
+        .Include(o => o.Lines);
+
     if (!string.IsNullOrWhiteSpace(status))
     {
-        if (!Enum.TryParse<OrderStatus>(status, ignoreCase: true, out var statusValue))
+        if (!Enum.TryParse<OrderStatus>(status, ignoreCase: true, out var parsedStatus))
         {
             return Results.BadRequest(new
             {
                 error = $"Invalid status '{status}'. Allowed values: {string.Join(", ", Enum.GetNames<OrderStatus>())}."
             });
         }
-        parsedStatus = statusValue;
+
+        var normalizedStatus = parsedStatus.ToString();
+        query = query.Where(o => o.Status == normalizedStatus);
     }
 
-    var orders = orderService.GetOrders(parsedStatus)
-        .Select(OrderResponse.FromDomain)
+    var rows = await query.ToListAsync(cancellationToken);
+    var response = rows
+        .OrderBy(o => o.CreatedAtUtc)
+        .Select(OrderPersistenceMapper.ToResponse)
         .ToList();
 
-    return Results.Ok(orders);
+    return Results.Ok(response);
 });
 
-app.MapGet("/orders/{id:guid}", (Guid id, OrderApplicationService orderService) =>
+app.MapGet("/orders/{id:guid}", async (Guid id, OnlineStoreDbContext db, CancellationToken cancellationToken) =>
 {
-    try
-    {
-        var order = orderService.GetOrderById(id);
-        return Results.Ok(OrderResponse.FromDomain(order));
-    }
-    catch (EntityNotFoundException ex)
-    {
-        return Results.NotFound(new { error = ex.Message });
-    }
+    var row = await db.Orders
+        .AsNoTracking()
+        .Include(o => o.Lines)
+        .FirstOrDefaultAsync(o => o.Id == id, cancellationToken);
+
+    if (row is null)
+        return Results.NotFound(new { error = $"Order '{id}' was not found." });
+
+    return Results.Ok(OrderPersistenceMapper.ToResponse(row));
 });
 
-app.MapPost("/orders", (CreateOrderRequest? request, OrderApplicationService orderService) =>
+app.MapPost("/orders", async (CreateOrderRequest? request, OnlineStoreDbContext db, CancellationToken cancellationToken) =>
 {
     if (request is null)
         return Results.BadRequest(new { error = "Request body is required." });
@@ -65,13 +74,17 @@ app.MapPost("/orders", (CreateOrderRequest? request, OrderApplicationService ord
 
     try
     {
-        var items = request.Items
-            .Select(i => new OrderItemInput(i.ProductName, i.Price, i.Quantity))
-            .ToList();
+        var order = new Order(request.CustomerId);
+        foreach (var item in request.Items)
+        {
+            order.AddItem(new Product(item.ProductName, item.Price), item.Quantity);
+        }
 
-        var created = orderService.CreateOrder(request.CustomerId, items);
-        var response = OrderResponse.FromDomain(created);
-        return Results.Created($"/orders/{created.Id}", response);
+        var row = OrderPersistenceMapper.ToRow(order);
+        db.Orders.Add(row);
+        await db.SaveChangesAsync(cancellationToken);
+
+        return Results.Created($"/orders/{order.Id}", OrderResponse.FromDomain(order));
     }
     catch (Exception ex) when (ex is ArgumentException or ArgumentOutOfRangeException or DomainRuleViolationException)
     {
@@ -79,16 +92,36 @@ app.MapPost("/orders", (CreateOrderRequest? request, OrderApplicationService ord
     }
 });
 
-app.MapPost("/orders/{id:guid}/pay", (Guid id, OrderApplicationService orderService) =>
+app.MapPost("/orders/{id:guid}/pay", async (
+    Guid id,
+    OnlineStoreDbContext db,
+    INotificationService notifications,
+    ILogger<Program> logger,
+    CancellationToken cancellationToken) =>
 {
+    var row = await db.Orders
+        .Include(o => o.Lines)
+        .FirstOrDefaultAsync(o => o.Id == id, cancellationToken);
+
+    if (row is null)
+        return Results.NotFound(new { error = $"Order '{id}' was not found." });
+
     try
     {
-        var paid = orderService.PayOrder(id);
-        return Results.Ok(OrderResponse.FromDomain(paid));
-    }
-    catch (EntityNotFoundException ex)
-    {
-        return Results.NotFound(new { error = ex.Message });
+        var order = OrderPersistenceMapper.ToDomain(row);
+        order.OrderPaid += paid =>
+        {
+            notifications.Notify($"Order {paid.Id} paid: {paid.Total:F2}");
+            logger.LogInformation("Order {OrderId} paid with total {OrderTotal}", paid.Id, paid.Total);
+        };
+
+        order.Pay();
+
+        row.Status = order.Status.ToString();
+        row.PaidAtUtc = order.PaidAtUtc;
+        await db.SaveChangesAsync(cancellationToken);
+
+        return Results.Ok(OrderResponse.FromDomain(order));
     }
     catch (OrderConflictException ex)
     {
@@ -100,16 +133,24 @@ app.MapPost("/orders/{id:guid}/pay", (Guid id, OrderApplicationService orderServ
     }
 });
 
-app.MapPost("/orders/{id:guid}/cancel", (Guid id, OrderApplicationService orderService) =>
+app.MapPost("/orders/{id:guid}/cancel", async (Guid id, OnlineStoreDbContext db, CancellationToken cancellationToken) =>
 {
+    var row = await db.Orders
+        .Include(o => o.Lines)
+        .FirstOrDefaultAsync(o => o.Id == id, cancellationToken);
+
+    if (row is null)
+        return Results.NotFound(new { error = $"Order '{id}' was not found." });
+
     try
     {
-        var cancelled = orderService.CancelOrder(id);
-        return Results.Ok(OrderResponse.FromDomain(cancelled));
-    }
-    catch (EntityNotFoundException ex)
-    {
-        return Results.NotFound(new { error = ex.Message });
+        var order = OrderPersistenceMapper.ToDomain(row);
+        order.Cancel();
+
+        row.Status = order.Status.ToString();
+        await db.SaveChangesAsync(cancellationToken);
+
+        return Results.Ok(OrderResponse.FromDomain(order));
     }
     catch (OrderConflictException ex)
     {
