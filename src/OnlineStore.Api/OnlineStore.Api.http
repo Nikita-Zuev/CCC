@@ -1,0 +1,78 @@
+@baseUrl = http://localhost:5011
+
+### 1. Health & OpenAPI
+GET {{baseUrl}}/health
+
+###
+GET {{baseUrl}}/openapi/v1.json
+
+### 2. Create order (201 Created)
+# @name createOrder
+POST {{baseUrl}}/orders
+Content-Type: application/json
+
+{
+  "customerId": "11111111-1111-1111-1111-111111111111",
+  "items": [
+    { "productName": "Mechanical Keyboard", "price": 2499.00, "quantity": 1 },
+    { "productName": "USB-C Cable", "price": 299.00, "quantity": 2 }
+  ]
+}
+
+### 3. Pay order (200 OK)
+@orderId = {{createOrder.response.body.id}}
+POST {{baseUrl}}/orders/{{orderId}}/pay
+
+### 4. Create empty return request for paid order (201 Created)
+# @name createReturn
+POST {{baseUrl}}/returns
+Content-Type: application/json
+
+{
+  "orderId": "{{orderId}}",
+  "reason": "Defective key switch"
+}
+
+### 5. Try to approve empty return -> 400 Bad Request
+@returnId = {{createReturn.response.body.id}}
+POST {{baseUrl}}/returns/{{returnId}}/approve
+Content-Type: application/json
+
+{
+  "note": "Should fail because no items"
+}
+
+### 6. Add return item (200 OK)
+POST {{baseUrl}}/returns/{{returnId}}/items
+Content-Type: application/json
+
+{
+  "productName": "Mechanical Keyboard",
+  "unitPrice": 2499.00,
+  "quantity": 1
+}
+
+### 7. Approve return request (200 OK)
+POST {{baseUrl}}/returns/{{returnId}}/approve
+Content-Type: application/json
+
+{
+  "note": "Defect confirmed by service desk"
+}
+
+### 8. Repeat approval / reject finalized return -> 409 Conflict
+POST {{baseUrl}}/returns/{{returnId}}/reject
+Content-Type: application/json
+
+{
+  "note": "Too late to reject"
+}
+
+### 9. List approved returns (200 OK)
+GET {{baseUrl}}/returns?status=Approved
+
+### 10. Get return by id (200 OK)
+GET {{baseUrl}}/returns/{{returnId}}
+
+### 11. Get missing return -> 404 Not Found
+GET {{baseUrl}}/returns/00000000-0000-0000-0000-000000000999
