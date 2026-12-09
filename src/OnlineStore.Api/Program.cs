@@ -1,8 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using OnlineStore.Api.Contracts;
 using OnlineStore.Api.Data;
-using OnlineStore.Api.Endpoints;
-using OnlineStore.Api.Services;
 using OnlineStore.Domain;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -11,7 +9,6 @@ builder.Services.AddOpenApi();
 builder.Services.AddDbContext<OnlineStoreDbContext>(options =>
     options.UseSqlite(builder.Configuration.GetConnectionString("Default") ?? "Data Source=onlinestore.db"));
 builder.Services.AddSingleton<INotificationService, ConsoleNotificationService>();
-builder.Services.AddScoped<ReturnApplicationService>();
 
 var app = builder.Build();
 
@@ -160,8 +157,6 @@ app.MapPost("/orders/{id:guid}/cancel", async (Guid id, OnlineStoreDbContext db,
         return Results.Conflict(new { error = ex.Message });
     }
 });
-
-app.MapReturnEndpoints();
 
 app.Run();
 
