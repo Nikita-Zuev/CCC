@@ -1,0 +1,48 @@
+@baseUrl = http://localhost:5011
+
+### 1. Health check
+GET {{baseUrl}}/health
+
+### 2. OpenAPI document (Development)
+GET {{baseUrl}}/openapi/v1.json
+
+### 3. Create order (201 Created)
+# @name createOrder
+POST {{baseUrl}}/orders
+Content-Type: application/json
+
+{
+  "customerId": "11111111-1111-1111-1111-111111111111",
+  "items": [
+    { "productName": "Mechanical Keyboard", "price": 2499.00, "quantity": 1 },
+    { "productName": "USB-C Cable", "price": 299.00, "quantity": 2 }
+  ]
+}
+
+### 4. Get all orders (200 OK)
+GET {{baseUrl}}/orders
+
+### 5. Get order by id (200 OK)
+@orderId = {{createOrder.response.body.id}}
+GET {{baseUrl}}/orders/{{orderId}}
+
+### 6. Pay order (200 OK)
+POST {{baseUrl}}/orders/{{orderId}}/pay
+
+### 7. Repeat payment -> 409 Conflict
+POST {{baseUrl}}/orders/{{orderId}}/pay
+
+### 8. Filter orders by status (Bonus: ?status=Paid)
+GET {{baseUrl}}/orders?status=Paid
+
+### 9. Get missing order -> 404 Not Found
+GET {{baseUrl}}/orders/00000000-0000-0000-0000-000000000999
+
+### 10. Invalid create request -> 400 Bad Request
+POST {{baseUrl}}/orders
+Content-Type: application/json
+
+{
+  "customerId": "00000000-0000-0000-0000-000000000000",
+  "items": []
+}
